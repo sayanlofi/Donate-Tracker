@@ -9,14 +9,44 @@ const rateLimit = require('express-rate-limit');
 const cfg = require('./config.json');
 
 const app = express();
+app.set('trust proxy', 1); // Render sits behind a proxy
 app.use(express.json({ limit: '10kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// ---- tiny JSON database (free, no setup) ----
-const DB = path.join(__dirname, 'data', 'db.json');
-fs.mkdirSync(path.dirname(DB), { recursive: true });
-const load = () => (fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : { donations: [] });
-const save = (d) => fs.writeFileSync(DB, JSON.stringify(d, null, 2));
+// ---- storage: Firestore if FIREBASE_SERVICE_ACCOUNT is set, otherwise a local JSON file (dev only) ----
+// Donation id = UTR, which makes duplicate UTRs impossible to store twice.
+const yr = () => new Date().getFullYear(), rno = (n) => `R${yr()}-${String(n).padStart(4, '0')}`;
+let store;
+if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+  const admin = require('firebase-admin');
+  admin.initializeApp({ credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)) });
+  const fdb = admin.firestore(), col = fdb.collection('donations'), counter = fdb.doc('meta/counter');
+  store = {
+    async create(d) { try { await col.doc(d.id).create(d); return true; } catch (e) { if (e.code === 6) return false; throw e; } },
+    async list() { return (await col.orderBy('createdAt', 'desc').limit(500).get()).docs.map((x) => x.data()); },
+    async donors() { return (await col.where('status', '==', 'approved').get()).docs.map((x) => x.data()).filter((d) => !d.anonymous).sort((a, b) => b.approvedAt.localeCompare(a.approvedAt)).slice(0, 100); },
+    approve: (id) => fdb.runTransaction(async (t) => {
+      const [d, c] = await Promise.all([t.get(col.doc(id)), t.get(counter)]);
+      if (!d.exists || d.data().status !== 'pending') return null;
+      const n = (c.exists ? c.data().n : 0) + 1, up = { status: 'approved', approvedAt: new Date().toISOString(), receiptNo: rno(n) };
+      t.set(counter, { n }); t.update(col.doc(id), up); return { ...d.data(), ...up };
+    }),
+    async reject(id) { const d = await col.doc(id).get(); if (!d.exists || d.data().status !== 'pending') return false; await col.doc(id).update({ status: 'rejected' }); return true; },
+  };
+} else {
+  console.log('No FIREBASE_SERVICE_ACCOUNT set: using local data/db.json (development only).');
+  const DB = path.join(__dirname, 'data', 'db.json');
+  fs.mkdirSync(path.dirname(DB), { recursive: true });
+  const load = () => (fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : []), save = (d) => fs.writeFileSync(DB, JSON.stringify(d, null, 2));
+  store = {
+    async create(d) { const a = load(); if (a.some((x) => x.id === d.id)) return false; a.push(d); save(a); return true; },
+    async list() { return load().reverse(); },
+    async donors() { return load().filter((d) => d.status === 'approved' && !d.anonymous).reverse().slice(0, 100); },
+    async approve(id) { const a = load(), d = a.find((x) => x.id === id); if (!d || d.status !== 'pending') return null;
+      Object.assign(d, { status: 'approved', approvedAt: new Date().toISOString(), receiptNo: rno(a.filter((x) => x.receiptNo).length + 1) }); save(a); return d; },
+    async reject(id) { const a = load(), d = a.find((x) => x.id === id); if (!d || d.status !== 'pending') return false; d.status = 'rejected'; save(a); return true; },
+  };
+}
 
 // ---- email (prints to console if SMTP is not set, handy for testing) ----
 const mailer = process.env.SMTP_HOST && nodemailer.createTransport({
@@ -101,22 +131,22 @@ app.post('/api/otp/verify', limiter, (req, res) => {
   res.json({ token, upi: process.env.UPI_ID, payee: cfg.committeeName });
 });
 
-app.post('/api/donate', limiter, (req, res) => {
+app.post('/api/donate', limiter, async (req, res) => {
   const s = sessions.get(req.body.token);
   if (!s || s.exp < Date.now()) return res.status(401).json({ error: 'Session expired. Verify again.' });
   const amount = Number(req.body.amount), utr = clean(req.body.utr, 12);
   if (!(amount >= cfg.minAmount && amount <= 1e6)) return res.status(400).json({ error: `Minimum amount is ₹${cfg.minAmount}.` });
   if (!/^\d{12}$/.test(utr)) return res.status(400).json({ error: 'UTR must be 12 digits (see your UPI app).' });
-  const db = load();
-  if (db.donations.some((d) => d.utr === utr)) return res.status(409).json({ error: 'This UTR was already submitted.' });
-  db.donations.push({ id: crypto.randomUUID(), name: s.name, contact: s.contact, channel: s.channel, amount, utr, anonymous: !!req.body.anonymous, status: 'pending', createdAt: new Date().toISOString() });
-  save(db);
-  res.json({ ok: true });
+  try {
+    const ok = await store.create({ id: utr, name: s.name, contact: s.contact, channel: s.channel, amount, utr, anonymous: !!req.body.anonymous, status: 'pending', createdAt: new Date().toISOString() });
+    if (!ok) return res.status(409).json({ error: 'This UTR was already submitted.' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Could not save. Try again.' }); }
 });
 
 // Public donor wall: approved + not anonymous only
-app.get('/api/donors', (_, res) => {
-  res.json(load().donations.filter((d) => d.status === 'approved' && !d.anonymous).map((d) => ({ name: d.name, amount: d.amount })).reverse().slice(0, 100));
+app.get('/api/donors', async (_, res) => {
+  try { res.json((await store.donors()).map((d) => ({ name: d.name, amount: d.amount }))); } catch (e) { console.error(e); res.json([]); }
 });
 
 // ---- admin ----
@@ -127,7 +157,7 @@ const admin = (req, res, next) => {
 };
 const adminLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 60 });
 
-app.get('/api/admin/donations', adminLimiter, admin, (_, res) => res.json(load().donations.slice().reverse()));
+app.get('/api/admin/donations', adminLimiter, admin, async (_, res) => { try { res.json(await store.list()); } catch (e) { console.error(e); res.status(500).json({ error: 'Database error.' }); } });
 
 function receiptPdf(d) {
   return new Promise((resolve) => {
@@ -144,19 +174,17 @@ function receiptPdf(d) {
 }
 
 app.post('/api/admin/:id/approve', adminLimiter, admin, async (req, res) => {
-  const db = load(), d = db.donations.find((x) => x.id === req.params.id);
-  if (!d || d.status !== 'pending') return res.status(404).json({ error: 'Not found or already handled.' });
-  d.status = 'approved'; d.approvedAt = new Date().toISOString();
-  d.receiptNo = `R${new Date().getFullYear()}-${String(db.donations.filter((x) => x.receiptNo).length + 1).padStart(4, '0')}`;
-  save(db);
-  try { await sendReceipt(d, await receiptPdf(d)); res.json({ ok: true }); }
-  catch (e) { console.error(e); res.json({ ok: true, warning: 'Approved, but the receipt could not be sent.' }); }
+  try {
+    const d = await store.approve(req.params.id);
+    if (!d) return res.status(404).json({ error: 'Not found or already handled.' });
+    try { await sendReceipt(d, await receiptPdf(d)); res.json({ ok: true }); }
+    catch (e) { console.error(e); res.json({ ok: true, warning: 'Approved, but the receipt could not be sent.' }); }
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Database error.' }); }
 });
 
-app.post('/api/admin/:id/reject', adminLimiter, admin, (req, res) => {
-  const db = load(), d = db.donations.find((x) => x.id === req.params.id);
-  if (!d || d.status !== 'pending') return res.status(404).json({ error: 'Not found or already handled.' });
-  d.status = 'rejected'; save(db); res.json({ ok: true });
+app.post('/api/admin/:id/reject', adminLimiter, admin, async (req, res) => {
+  try { (await store.reject(req.params.id)) ? res.json({ ok: true }) : res.status(404).json({ error: 'Not found or already handled.' }); }
+  catch (e) { console.error(e); res.status(500).json({ error: 'Database error.' }); }
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('Running on http://localhost:' + (process.env.PORT || 3000)));
