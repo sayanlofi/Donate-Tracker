@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Donate</title>
+<style>
+:root{--ink:#1d2350;--gold:#f5a300;--bg:#f6f7fb;--card:#fff;--muted:#5b6080}
+@media(prefers-color-scheme:dark){:root{--ink:#e8eaff;--bg:#12142b;--card:#1b1e3d;--muted:#a3a8d0}}
+*{box-sizing:border-box}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:460px;margin:0 auto;padding:24px 16px}
+h1{font:700 28px/1.2 Georgia,serif;margin:0 0 4px}p.t{margin:0 0 20px;color:var(--muted)}
+.card{background:var(--card);border-radius:14px;padding:18px;margin-bottom:16px;border:1px solid #8883}
+label{display:block;font-size:14px;margin:10px 0 4px}
+input{width:100%;padding:12px;border-radius:8px;border:1px solid #8886;background:transparent;color:inherit;font:inherit}
+button,a.btn{display:block;width:100%;margin-top:14px;padding:13px;border:0;border-radius:8px;background:var(--gold);color:#1d2350;font:600 16px system-ui;text-align:center;text-decoration:none;cursor:pointer}
+input:focus,button:focus-visible,a.btn:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+.err{color:#d33;min-height:1.2em;font-size:14px;margin:8px 0 0}.hide{display:none}
+.chk{display:flex;gap:8px;align-items:center;margin-top:12px;font-size:14px}.chk input{width:auto}
+.upi{text-align:center;animation:pop .8s cubic-bezier(.2,1.4,.4,1) both}
+.upi b{display:block;font-size:22px;margin:8px 0;word-break:break-all}
+.glow{width:64px;height:64px;margin:0 auto;border-radius:50%;background:radial-gradient(circle,#ffd45a,var(--gold) 60%,#0000 72%);animation:pulse 1.6s ease-out 2}
+@keyframes pop{from{opacity:0;transform:scale(.6) rotate(-4deg)}to{opacity:1;transform:none}}
+@keyframes pulse{0%{box-shadow:0 0 0 0 #f5a30088}100%{box-shadow:0 0 0 40px #f5a30000}}
+@media(prefers-reduced-motion:reduce){.upi,.glow{animation:none}.ck circle,.ck path{animation:none;stroke-dashoffset:0}}
+.dots{display:flex;gap:6px;margin:-8px 0 16px}.dots i{flex:1;height:4px;border-radius:2px;background:#8884;transition:background .4s}.dots i.on{background:var(--gold)}
+.ck circle,.ck path{stroke-dasharray:160;stroke-dashoffset:160;animation:draw .9s ease forwards}.ck path{animation-delay:.4s}@keyframes draw{to{stroke-dashoffset:0}}
+ul{list-style:none;padding:0;margin:0}li{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #8883}
+</style></head><body><main>
+<h1 id="name">Donate</h1><p class="t" id="tag"></p><div class="dots"><i class="on"></i><i></i><i></i><i></i></div>
+
+<div class="card" id="s1">
+  <label for="n">Your name</label><input id="n" autocomplete="name">
+  <label for="e">Email or WhatsApp number</label><input id="e" autocomplete="username" placeholder="you@gmail.com or 98XXXXXXXX">
+  <label for="a">Amount (₹)</label><input id="a" type="number" inputmode="numeric" min="1">
+  <button id="send">Send verification code</button><p class="err" id="e1"></p>
+</div>
+
+<div class="card hide" id="s2">
+  <label for="o">Enter the 6-digit code sent to you</label><input id="o" inputmode="numeric" maxlength="6">
+  <button id="ver">Verify</button><p class="err" id="e2"></p>
+</div>
+
+<div class="card hide" id="s3">
+  <div class="upi"><div class="glow"></div>
+    <p>Verified. Pay to this UPI ID:</p><b id="upi"></b>
+    <a class="btn" id="pay" href="#">Open my UPI app</a>
+  </div>
+  <label for="u">After paying, enter the 12-digit UTR from your UPI app</label><input id="u" inputmode="numeric" maxlength="12">
+  <div class="chk"><input type="checkbox" id="an"><label for="an" style="margin:0">Don't show my name publicly</label></div>
+  <button id="sub">I have paid</button><p class="err" id="e3"></p>
+</div>
+
+<div class="card hide" id="s4"><svg class="ck" viewBox="0 0 52 52" width="64" height="64"><circle cx="26" cy="26" r="24" fill="none" stroke="#f5a300" stroke-width="3"/><path d="M14 27l8 8 16-17" fill="none" stroke="#f5a300" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg><br><b>Thank you!</b><p>We will check your payment. Your receipt will arrive on the email or WhatsApp you verified once we approve it.</p></div>
+
+<div class="card"><b>Our donors</b><ul id="list"><li>Be the first to donate.</li></ul></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);let token='';
+const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||'Something went wrong');return j});
+const show=id=>{['s1','s2','s3','s4'].forEach(x=>$(x).classList.add('hide'));$(id).classList.remove('hide');document.querySelectorAll('.dots i').forEach((d,i)=>d.classList.toggle('on',i<=['s1','s2','s3','s4'].indexOf(id)))};
+fetch('/api/config').then(r=>r.json()).then(c=>{$('name').textContent=c.committeeName;document.title='Donate · '+c.committeeName;$('tag').textContent=c.tagline});
+fetch('/api/donors').then(r=>r.json()).then(d=>{if(!d.length)return;$('list').replaceChildren(...d.map(x=>{const li=document.createElement('li'),a=document.createElement('span'),b=document.createElement('span');a.textContent=x.name;b.textContent='₹'+x.amount;li.append(a,b);return li}))});
+$('send').onclick=async()=>{$('e1').textContent='';try{await post('/api/otp/send',{name:$('n').value,contact:$('e').value});if(!(+$('a').value>0))throw new Error('Enter an amount.');show('s2')}catch(e){$('e1').textContent=e.message}};
+$('ver').onclick=async()=>{$('e2').textContent='';try{const r=await post('/api/otp/verify',{contact:$('e').value,otp:$('o').value});token=r.token;$('upi').textContent=r.upi;$('pay').href=`upi://pay?pa=${encodeURIComponent(r.upi)}&pn=${encodeURIComponent(r.payee)}&am=${+$('a').value}&cu=INR`;show('s3')}catch(e){$('e2').textContent=e.message}};
+$('sub').onclick=async()=>{$('e3').textContent='';try{await post('/api/donate',{token,amount:+$('a').value,utr:$('u').value,anonymous:$('an').checked});show('s4')}catch(e){$('e3').textContent=e.message}};
+</script></body></html>
